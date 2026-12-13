@@ -40,7 +40,6 @@
 #include "tool_state.h"
 #include "translation_loader.h"
 
-#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -6815,12 +6814,6 @@ SlotInfo spoolman_petg(int spool_id) {
     edit.color_rgb = 0xF5F5F5;
     edit.spoolman_id = spool_id;
     return edit;
-}
-
-size_t count_containing(const std::vector<std::string>& history, const std::string& needle) {
-    return static_cast<size_t>(std::count_if(
-        history.begin(), history.end(),
-        [&](const std::string& s) { return s.find(needle) != std::string::npos; }));
 }
 
 /// Head 0 linked to Spoolman spool 5 through SpoolLink, the spool resting in
