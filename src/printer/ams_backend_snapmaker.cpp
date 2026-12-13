@@ -329,6 +329,7 @@ void AmsBackendSnapmaker::set_discovery(const helix::PrinterDiscovery& discovery
     const std::string feed_variable =
         discovery.macro_config_name(snapmaker::feed_mode::kFeedVariableMacro);
     feed_variable_object_ = feed_variable.empty() ? std::string{} : "gcode_macro " + feed_variable;
+    has_spoollink_ = discovery.has_spoollink();
     // The map belongs to the printer just discovered: its own macro frame
     // restates it, and until then a head takes the stock wiring.
     feed_channels_ = snapmaker::feed_mode::stock_channel_map();
@@ -1576,11 +1577,22 @@ AmsError AmsBackendSnapmaker::apply_user_edit(int slot_index, const SlotInfo& in
         return err;
 
     std::optional<RecordWrite> record_write;
+    std::string spool_link;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto* slot = system_info_.units[0].get_slot(slot_index);
         if (!slot)
             return AmsErrorHelper::invalid_slot(lane_noun(), slot_index, kNumTools - 1);
+
+        // With SpoolLink installed the head's Spoolman link is the firmware's
+        // filament_spool_id, which only SET_SPOOL_ID sets: a link stored only
+        // in the lane record never reaches Spoolman (prestonbrown/helixscreen#2246).
+        const auto prior = overrides_.find(slot_index);
+        const int prior_spool = prior != overrides_.end() ? prior->second.spoolman_id : 0;
+        const int new_spool = std::max(info.spoolman_id, 0);
+        if (has_spoollink_ && new_spool != std::max(prior_spool, 0)) {
+            spool_link = spool_link_gcode(slot_index, new_spool);
+        }
 
         // print_task_config is the head's firmware record: RESUME refuses a
         // used head whose record names no type, and the stock screen and
@@ -1589,7 +1601,12 @@ AmsError AmsBackendSnapmaker::apply_user_edit(int slot_index, const SlotInfo& in
         // edit that would change it is refused, not held: a held write would
         // leave the lane showing a type the firmware never took.
         record_write = plan_record_write_locked(slot_index, info, slot->material != info.material);
-        if (record_write && record_writes_held_locked(slot_index)) {
+        // SpoolLink fills a linked head's record from Spoolman itself, and a
+        // SET_PRINT_FILAMENT_CONFIG of ours would reset its spool id to 0.
+        if (has_spoollink_ && new_spool > 0) {
+            record_write.reset();
+        }
+        if ((record_write || !spool_link.empty()) && record_writes_held_locked(slot_index)) {
             spdlog::info("{} head {} filament record edit refused while the heads are busy",
                          backend_log_tag(), slot_index);
             return AmsErrorHelper::busy_with_print();
@@ -1619,6 +1636,21 @@ AmsError AmsBackendSnapmaker::apply_user_edit(int slot_index, const SlotInfo& in
     // unofficial. The Extended Firmware's filament_detect/set fills the same
     // record but flags the head official, as an RFID spool, and the firmware
     // then refuses plain writes to it.
+    // The link goes first: an unlink's own record write then names the type.
+    if (!spool_link.empty() && api_) {
+        const char* tag = backend_log_tag();
+        spdlog::info("{} head {} Spoolman link: {}", tag, slot_index, spool_link);
+        api_->execute_gcode(
+            spool_link,
+            [tag, slot_index]() {
+                spdlog::debug("{} head {} Spoolman link sent", tag, slot_index);
+            },
+            [tag, slot_index](const MoonrakerError& err) {
+                spdlog::warn("{} head {} Spoolman link failed: {}", tag, slot_index, err.message);
+            },
+            /*timeout_ms=*/0, /*silent=*/false, /*on_queued=*/nullptr,
+            /*caller_surfaces_errors=*/false);
+    }
     if (record_write) {
         write_task_filament_record(slot_index, info, *record_write);
     }
@@ -3443,6 +3475,22 @@ void AmsBackendSnapmaker::write_task_filament_record(int head, const SlotInfo& i
         /*caller_surfaces_errors=*/false);
 }
 
+std::string AmsBackendSnapmaker::spool_link_gcode(int head, int spool_id) {
+    return fmt::format("SET_SPOOL_ID CHANNEL={} SPOOL_ID={}", head, std::max(spool_id, 0));
+}
+
+bool AmsBackendSnapmaker::spool_link_owns_head_locked(int head) const {
+    if (!has_spoollink_) {
+        return false;
+    }
+    const auto ovr = overrides_.find(head);
+    if (ovr == overrides_.end() || ovr->second.spoolman_id <= 0) {
+        return false;
+    }
+    const auto idx = static_cast<size_t>(head);
+    return !tag_has_card_[idx].value_or(false) && !card_seen_[idx];
+}
+
 bool AmsBackendSnapmaker::calibration_holds_heads_locked() const {
     return main_state_ && *main_state_ == snapmaker::nozzle_offset::kMainStateXyzOffsetCalibrate;
 }
@@ -3464,6 +3512,10 @@ std::vector<std::pair<int, std::string>> AmsBackendSnapmaker::official_flag_repa
     for (int head = 0; head < kNumTools; ++head) {
         const auto idx = static_cast<size_t>(head);
         if (official_repair_sent_[idx]) {
+            continue;
+        }
+        // SpoolLink flags the heads it fills official; that flag is its own.
+        if (spool_link_owns_head_locked(head)) {
             continue;
         }
         // Only a filled entry with no card behind it, on a channel that has
@@ -3543,7 +3595,7 @@ std::vector<std::pair<int, std::string>> AmsBackendSnapmaker::record_restores_lo
         // calibration): only a record that also names the spool, which only
         // an edit or a Spoolman link puts there, or an edit the firmware has
         // not stated yet.
-        if (unechoed_edit_locked(head) == nullptr) {
+        if (unechoed_edit_locked(head) == nullptr && !spool_link_owns_head_locked(head)) {
             const auto ovr = overrides_.find(head);
             if (ovr == overrides_.end() || ovr->second.material.empty() ||
                 !record_names_spool(ovr->second)) {
@@ -3607,6 +3659,23 @@ std::string AmsBackendSnapmaker::unset_record_restore_locked(int head) const {
     if (!task_type_[idx].has_value() || !is_unset_task_field(*task_type_[idx])) {
         return {};
     }
+    // The firmware's clear also zeroed the head's spool id, which a record
+    // write leaves at 0. A head SpoolLink links gets its link sent after the
+    // record: SpoolLink then puts back the id and Spoolman's record for it,
+    // while the record written first already satisfies RESUME's gate, which
+    // SpoolLink's own asynchronous write could reach too late.
+    const std::string link = spool_link_owns_head_locked(head)
+                                 ? spool_link_gcode(head, overrides_.at(head).spoolman_id)
+                                 : std::string{};
+    std::string record = record_restore_script_locked(head);
+    if (link.empty()) {
+        return record;
+    }
+    return record.empty() ? link : record + "\n" + link;
+}
+
+std::string AmsBackendSnapmaker::record_restore_script_locked(int head) const {
+    const auto idx = static_cast<size_t>(head);
     const std::optional<bool> needs_force = record_write_needs_force_locked(head);
     if (!needs_force) {
         return {};

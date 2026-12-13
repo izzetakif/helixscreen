@@ -40,6 +40,7 @@
 #include "tool_state.h"
 #include "translation_loader.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -6791,4 +6792,201 @@ TEST_CASE_METHOD(SnapmakerFixture,
         h.frame(make_head_record(0, "NONE", "FFFFFFFF"));
         CHECK(h.config_writes().size() == 2);
     }
+}
+
+// ============================================================================
+// SpoolLink (Extended Firmware): a Spoolman link reaches the firmware
+// (prestonbrown/helixscreen#2246)
+// ============================================================================
+
+namespace {
+
+void enable_spoollink(AmsBackendSnapmaker& backend) {
+    helix::PrinterDiscovery d;
+    d.parse_objects(json::array({"spoollink", "gcode_macro SET_SPOOL_ID"}));
+    backend.set_discovery(d);
+}
+
+SlotInfo spoolman_petg(int spool_id) {
+    SlotInfo edit;
+    edit.brand = "Sunlu";
+    edit.spool_name = "High Speed Matte PETG";
+    edit.material = "PETG";
+    edit.color_rgb = 0xF5F5F5;
+    edit.spoolman_id = spool_id;
+    return edit;
+}
+
+size_t count_containing(const std::vector<std::string>& history, const std::string& needle) {
+    return static_cast<size_t>(std::count_if(
+        history.begin(), history.end(),
+        [&](const std::string& s) { return s.find(needle) != std::string::npos; }));
+}
+
+/// Head 0 linked to Spoolman spool 5 through SpoolLink, the spool resting in
+/// the feeder port, and SpoolLink's record echoed back.
+void link_head0_spool5(FilamentRecordHarness& h) {
+    enable_spoollink(h.backend);
+    h.frame(make_detect_card(0, 0));
+    h.frame(make_feed_status(0, "unload_finish", /*filament_detected=*/true));
+    helix::test::edit_slot_as_user(h.backend, 0, spoolman_petg(5));
+    FilamentRecordHarness::drain();
+    h.frame(make_head_record(0, "PETG", "F5F5F5FF"));
+    h.printer.client.clear_gcode_script_history();
+}
+
+json head0_cleared() {
+    return make_head_record(0, "NONE", "FFFFFFFF");
+}
+
+} // namespace
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker with SpoolLink a Spoolman pick links the head through SET_SPOOL_ID",
+                 "[ams][snapmaker][filament_record][spoollink]") {
+    lv_init_safe();
+    FilamentRecordHarness h("spoollink_pick");
+    enable_spoollink(h.backend);
+    h.frame(make_task_filament({"NONE", "NONE", "NONE", "NONE"}));
+    h.printer.client.clear_gcode_script_history();
+
+    REQUIRE(helix::test::apply_edit(h.backend, 1, spoolman_petg(18)).success());
+    FilamentRecordHarness::drain();
+
+    const auto history = h.history();
+    CHECK(count_containing(history, "SET_SPOOL_ID CHANNEL=1 SPOOL_ID=18") == 1);
+    // SpoolLink fills the record from Spoolman; a record write of ours would
+    // reset the spool id to 0.
+    CHECK(h.config_writes().empty());
+
+    SECTION("a re-save of the same link sends nothing") {
+        h.printer.client.clear_gcode_script_history();
+        REQUIRE(helix::test::apply_edit(h.backend, 1, spoolman_petg(18)).success());
+        FilamentRecordHarness::drain();
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID") == 0);
+    }
+    SECTION("another spool relinks the head") {
+        h.printer.client.clear_gcode_script_history();
+        REQUIRE(helix::test::apply_edit(h.backend, 1, spoolman_petg(7)).success());
+        FilamentRecordHarness::drain();
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID CHANNEL=1 SPOOL_ID=7") == 1);
+    }
+    SECTION("an unlink sends SPOOL_ID=0 before the record write") {
+        h.printer.client.clear_gcode_script_history();
+        SlotInfo plain = spoolman_petg(0);
+        plain.brand.clear();
+        plain.spool_name.clear();
+        REQUIRE(helix::test::apply_edit(h.backend, 1, plain).success());
+        FilamentRecordHarness::drain();
+        const auto after = h.history();
+        const size_t unlink = index_of_containing(after, "SET_SPOOL_ID CHANNEL=1 SPOOL_ID=0");
+        REQUIRE(unlink < after.size());
+        const size_t record = index_of_containing(after, "SET_PRINT_FILAMENT_CONFIG");
+        if (record < after.size()) {
+            CHECK(unlink < record);
+        }
+    }
+}
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker with SpoolLink refuses a link change while a print holds the heads",
+                 "[ams][snapmaker][filament_record][spoollink]") {
+    lv_init_safe();
+    FilamentRecordHarness h("spoollink_printing");
+    enable_spoollink(h.backend);
+    h.frame(make_task_filament({"NONE", "NONE", "NONE", "NONE"}));
+    h.print("printing");
+    h.printer.client.clear_gcode_script_history();
+
+    CHECK_FALSE(helix::test::apply_edit(h.backend, 2, spoolman_petg(9)).success());
+    FilamentRecordHarness::drain();
+    CHECK(count_containing(h.history(), "SET_SPOOL_ID") == 0);
+}
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker without SpoolLink a Spoolman pick sends no SET_SPOOL_ID",
+                 "[ams][snapmaker][filament_record][spoollink]") {
+    lv_init_safe();
+    FilamentRecordHarness h("spoollink_absent");
+    h.frame(make_task_filament({"NONE", "NONE", "NONE", "NONE"}));
+    h.printer.client.clear_gcode_script_history();
+
+    REQUIRE(helix::test::apply_edit(h.backend, 1, spoolman_petg(18)).success());
+    FilamentRecordHarness::drain();
+
+    CHECK(count_containing(h.history(), "SET_SPOOL_ID") == 0);
+    CHECK(h.config_writes().size() == 2);
+}
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker with SpoolLink re-links a tagless head the firmware cleared",
+                 "[ams][snapmaker][filament_record][spoollink][record_drift]") {
+    lv_init_safe();
+    FilamentRecordHarness h("spoollink_relink");
+    link_head0_spool5(h);
+
+    SECTION("a clear while the spool rests in the feeder sends the link back") {
+        h.frame(head0_cleared());
+        const auto history = h.history();
+        const size_t link = index_of_containing(history, "SET_SPOOL_ID CHANNEL=0 SPOOL_ID=5");
+        REQUIRE(link < history.size());
+        // The record goes first, so RESUME's gate never waits on SpoolLink.
+        const size_t record = index_of_containing(history, "CONFIG_EXTRUDER=0");
+        if (record < history.size()) {
+            CHECK(record <= link);
+        }
+    }
+    SECTION("within the settle time the link is not repeated, and is bounded after") {
+        h.frame(head0_cleared());
+        h.frame(head0_cleared());
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID CHANNEL=0") == 1);
+        for (int i = 0; i < 6; ++i) {
+            SnapmakerTestAccess::age_record_restores(h.backend);
+            h.frame(head0_cleared());
+        }
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID CHANNEL=0") == 3);
+    }
+    SECTION("nothing is sent while a print holds the heads") {
+        h.print("printing");
+        h.frame(head0_cleared());
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID") == 0);
+        h.print("complete");
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID CHANNEL=0 SPOOL_ID=5") == 1);
+    }
+    SECTION("a spool that left the feeder is not re-linked") {
+        h.frame(make_feed_status(0, "wait_insert", /*filament_detected=*/false));
+        h.frame(head0_cleared());
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID") == 0);
+    }
+    SECTION("a spool inserted since the link is not re-linked") {
+        h.frame(make_feed_status(0, "wait_insert", /*filament_detected=*/false));
+        h.frame(make_feed_status(0, "wait_insert", /*filament_detected=*/true));
+        h.frame(head0_cleared());
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID") == 0);
+    }
+    SECTION("a card on the channel resolves its own spool") {
+        h.frame(make_detect_card(0, json::array({144, 32, 196, 2})));
+        h.printer.client.clear_gcode_script_history();
+        h.frame(head0_cleared());
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID") == 0);
+    }
+}
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker with SpoolLink leaves the official flag SpoolLink set",
+                 "[ams][snapmaker][filament_record][spoollink]") {
+    lv_init_safe();
+    FilamentRecordHarness h("spoollink_official");
+    link_head0_spool5(h);
+    json official = make_head_record(0, "PETG", "F5F5F5FF");
+    official["print_task_config"]["filament_official"] = json::array({true, false, false, false});
+    h.frame(official);
+    h.print("complete");
+    CHECK(h.config_writes().empty());
+}
+
+TEST_CASE("Snapmaker SpoolLink gcode", "[ams][snapmaker][spoollink]") {
+    CHECK(AmsBackendSnapmaker::spool_link_gcode(2, 27) == "SET_SPOOL_ID CHANNEL=2 SPOOL_ID=27");
+    CHECK(AmsBackendSnapmaker::spool_link_gcode(0, 0) == "SET_SPOOL_ID CHANNEL=0 SPOOL_ID=0");
+    CHECK(AmsBackendSnapmaker::spool_link_gcode(1, -3) == "SET_SPOOL_ID CHANNEL=1 SPOOL_ID=0");
 }

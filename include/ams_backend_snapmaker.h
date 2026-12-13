@@ -1102,6 +1102,28 @@ class AmsBackendSnapmaker : public AmsSubscriptionBackend {
     /// mutex_.
     std::array<bool, kNumTools> official_repair_sent_{};
 
+    /// The Extended Firmware's SpoolLink is installed (a `spoollink` object or
+    /// `[spoollink]` section). It then owns a head's Spoolman link: its
+    /// SET_SPOOL_ID macro stores print_task_config.filament_spool_id and fills
+    /// the head's record from Spoolman, and Moonraker follows that id for the
+    /// active spool. Any SET_PRINT_FILAMENT_CONFIG without FILAMENT_SPOOL_ID
+    /// resets the id to 0, so a head linked through SpoolLink takes no record
+    /// write of ours. Set by set_discovery(). Under mutex_.
+    bool has_spoollink_ = false;
+
+    /// Whether SpoolLink holds @p head's link to the Spoolman spool its lane
+    /// record names: SpoolLink is installed, the record names a spool, and no
+    /// RFID card sits on the channel (a card resolves its own spool). Caller
+    /// holds mutex_.
+    [[nodiscard]] bool spool_link_owns_head_locked(int head) const;
+
+  public:
+    /// The SpoolLink script linking @p head to Spoolman spool @p spool_id
+    /// (0 unlinks it).
+    [[nodiscard]] static std::string spool_link_gcode(int head, int spool_id);
+
+  private:
+
     /// Per head: the lane's declaration has been written back since the
     /// firmware record last named a type. Under mutex_.
     std::array<bool, kNumTools> record_restore_sent_{};
@@ -1309,6 +1331,10 @@ class AmsBackendSnapmaker : public AmsSubscriptionBackend {
     /// the slot names a material. The type and color are the head's unechoed
     /// edit's, else the lane override's. Caller holds mutex_.
     [[nodiscard]] std::string unset_record_restore_locked(int head) const;
+
+    /// The SET_PRINT_FILAMENT_CONFIG half of unset_record_restore_locked():
+    /// the slot's declaration written back, or empty. Caller holds mutex_.
+    [[nodiscard]] std::string record_restore_script_locked(int head) const;
 
     /// Send each script in @p writes as its own request, logging @p why per
     /// head. Main thread, outside mutex_.
