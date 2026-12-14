@@ -1111,6 +1111,10 @@ class AmsBackendSnapmaker : public AmsSubscriptionBackend {
     /// write of ours. Set by set_discovery(). Under mutex_.
     bool has_spoollink_ = false;
 
+    /// print_task_config.filament_spool_id per head: the spool the firmware
+    /// holds the head linked to. Unset until the first frame carrying it.
+    std::array<std::optional<int>, kNumTools> task_spool_id_{};
+
     /// Whether SpoolLink holds @p head's link to the Spoolman spool its lane
     /// record names: SpoolLink is installed, the record names a spool, and no
     /// RFID card sits on the channel (a card resolves its own spool). Caller

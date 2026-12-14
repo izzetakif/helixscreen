@@ -125,6 +125,8 @@ struct PrintTaskConfigDelta {
     std::array<std::optional<std::string>, kToolCount> filament_sub_type;
     /// Whether the head's entry came from a Snapmaker RFID spool.
     std::array<std::optional<bool>, kToolCount> filament_official;
+    /// The Spoolman spool the head is linked to (Extended Firmware), 0 for none.
+    std::array<std::optional<int>, kToolCount> filament_spool_id;
     /// Hex RGBA, as the firmware spells it; see rgb_from_rgba_hex.
     std::array<std::optional<std::string>, kToolCount> filament_color_rgba;
 };

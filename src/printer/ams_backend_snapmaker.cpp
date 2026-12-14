@@ -329,7 +329,11 @@ void AmsBackendSnapmaker::set_discovery(const helix::PrinterDiscovery& discovery
     const std::string feed_variable =
         discovery.macro_config_name(snapmaker::feed_mode::kFeedVariableMacro);
     feed_variable_object_ = feed_variable.empty() ? std::string{} : "gcode_macro " + feed_variable;
-    has_spoollink_ = discovery.has_spoollink();
+    // The [spoollink] section arrives with the configfile, after this backend
+    // is built from objects/list, and SpoolLink registers no status object; its
+    // SET_SPOOL_ID macro is in objects/list from the start. Without AFC the
+    // macro comes only from SpoolLink.
+    has_spoollink_ = discovery.has_spoollink() || discovery.has_macro("SET_SPOOL_ID");
     // The map belongs to the printer just discovered: its own macro frame
     // restates it, and until then a head takes the stock wiring.
     feed_channels_ = snapmaker::feed_mode::stock_channel_map();
@@ -371,6 +375,7 @@ void AmsBackendSnapmaker::on_started() {
         tag_names_identity_.fill(std::nullopt);
         task_vendor_.fill(std::nullopt);
         task_official_.fill(std::nullopt);
+        task_spool_id_.fill(std::nullopt);
         task_type_.fill(std::nullopt);
         task_color_.fill(std::nullopt);
         task_subtype_.fill(std::nullopt);
@@ -1590,7 +1595,15 @@ AmsError AmsBackendSnapmaker::apply_user_edit(int slot_index, const SlotInfo& in
         const auto prior = overrides_.find(slot_index);
         const int prior_spool = prior != overrides_.end() ? prior->second.spoolman_id : 0;
         const int new_spool = std::max(info.spoolman_id, 0);
-        if (has_spoollink_ && new_spool != std::max(prior_spool, 0)) {
+        // A save also relinks a head the firmware holds unlinked, or linked to
+        // another spool: a link made before SpoolLink was seen, or one a
+        // firmware clear took away, is sent by saving the spool again.
+        const auto& firmware_spool = task_spool_id_[static_cast<size_t>(slot_index)];
+        // Only a save naming a spool: a save naming none leaves a link another
+        // writer (the Filament Manager) made.
+        const bool firmware_differs =
+            new_spool > 0 && firmware_spool.has_value() && *firmware_spool != new_spool;
+        if (has_spoollink_ && (new_spool != std::max(prior_spool, 0) || firmware_differs)) {
             spool_link = spool_link_gcode(slot_index, new_spool);
         }
 
@@ -2546,6 +2559,9 @@ void AmsBackendSnapmaker::apply_task_slot_identity_locked(
         }
         if (ptc.filament_sub_type[i]) {
             task_subtype_[static_cast<size_t>(i)] = *ptc.filament_sub_type[i];
+        }
+        if (ptc.filament_spool_id[i]) {
+            task_spool_id_[static_cast<size_t>(i)] = *ptc.filament_spool_id[i];
         }
         if (ptc.filament_official[i]) {
             task_official_[static_cast<size_t>(i)] = *ptc.filament_official[i];

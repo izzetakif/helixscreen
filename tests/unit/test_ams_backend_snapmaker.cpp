@@ -6800,9 +6800,13 @@ TEST_CASE_METHOD(SnapmakerFixture,
 
 namespace {
 
+/// What a U1 with SpoolLink lists in objects/list, the only discovery the
+/// backend has when it is built: the SET_SPOOL_ID macro, and no `spoollink`
+/// object (SpoolLink registers no status; its section arrives later, with the
+/// configfile).
 void enable_spoollink(AmsBackendSnapmaker& backend) {
     helix::PrinterDiscovery d;
-    d.parse_objects(json::array({"spoollink", "gcode_macro SET_SPOOL_ID"}));
+    d.parse_objects(json::array({"gcode_macro SET_SPOOL_ID"}));
     backend.set_discovery(d);
 }
 
@@ -6976,6 +6980,70 @@ TEST_CASE_METHOD(SnapmakerFixture,
     h.frame(official);
     h.print("complete");
     CHECK(h.config_writes().empty());
+}
+
+namespace {
+json head_spool_ids(const std::array<int, 4>& ids) {
+    return json{{"print_task_config",
+                 {{"filament_spool_id", json::array({ids[0], ids[1], ids[2], ids[3]})}}}};
+}
+} // namespace
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker with SpoolLink a re-save relinks a head the firmware holds unlinked",
+                 "[ams][snapmaker][filament_record][spoollink]") {
+    lv_init_safe();
+    FilamentRecordHarness h("spoollink_resave");
+    enable_spoollink(h.backend);
+    h.frame(make_task_filament({"PETG", "PETG", "PLA", "NONE"}));
+    h.frame(head_spool_ids({0, 0, 0, 0}));
+    REQUIRE(helix::test::apply_edit(h.backend, 1, spoolman_petg(18)).success());
+    FilamentRecordHarness::drain();
+    // The firmware never took the link (sent before SpoolLink was seen, or
+    // cleared since): it still reads 0.
+    h.frame(head_spool_ids({0, 0, 0, 0}));
+    h.printer.client.clear_gcode_script_history();
+
+    SECTION("saving the same spool again sends the link") {
+        REQUIRE(helix::test::apply_edit(h.backend, 1, spoolman_petg(18)).success());
+        FilamentRecordHarness::drain();
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID CHANNEL=1 SPOOL_ID=18") == 1);
+    }
+    SECTION("once the firmware holds the link, a re-save sends nothing") {
+        h.frame(head_spool_ids({0, 18, 0, 0}));
+        REQUIRE(helix::test::apply_edit(h.backend, 1, spoolman_petg(18)).success());
+        FilamentRecordHarness::drain();
+        CHECK(count_containing(h.history(), "SET_SPOOL_ID") == 0);
+    }
+}
+
+TEST_CASE_METHOD(SnapmakerFixture,
+                 "Snapmaker with SpoolLink a save naming no spool leaves another writer's link",
+                 "[ams][snapmaker][filament_record][spoollink]") {
+    lv_init_safe();
+    FilamentRecordHarness h("spoollink_foreign_link");
+    enable_spoollink(h.backend);
+    h.frame(make_task_filament({"PETG", "PETG", "PLA", "NONE"}));
+    // The Filament Manager linked head 2 to spool 9; HelixScreen names none.
+    h.frame(head_spool_ids({0, 0, 9, 0}));
+    h.printer.client.clear_gcode_script_history();
+
+    SlotInfo plain = spoolman_petg(0);
+    plain.brand.clear();
+    plain.spool_name.clear();
+    plain.material = "PLA";
+    REQUIRE(helix::test::apply_edit(h.backend, 2, plain).success());
+    FilamentRecordHarness::drain();
+    CHECK(count_containing(h.history(), "SET_SPOOL_ID") == 0);
+}
+
+TEST_CASE("Snapmaker status parse reads filament_spool_id", "[snapmaker][spoollink]") {
+    const json status = head_spool_ids({0, 18, 0, 5});
+    const auto delta = snapmaker::parse_status(status);
+    REQUIRE(delta.print_task_config.has_value());
+    CHECK(delta.print_task_config->filament_spool_id[1] == 18);
+    CHECK(delta.print_task_config->filament_spool_id[3] == 5);
+    CHECK(delta.print_task_config->filament_spool_id[0] == 0);
 }
 
 TEST_CASE("Snapmaker SpoolLink gcode", "[ams][snapmaker][spoollink]") {
