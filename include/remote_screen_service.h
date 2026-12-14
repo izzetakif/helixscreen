@@ -24,6 +24,12 @@ class ScreenHttpServer;
 /// HELIX_REMOTE_SCREEN=firmware, or set up the fb0 mirror it serves from).
 bool remote_screen_firmware_provides();
 
+/// Settings key: run the built-in screen server even where the platform hook
+/// attached the fb0 mirror for a firmware screen page (HELIX_REMOTE_SCREEN_FB0).
+/// HELIX_REMOTE_SCREEN=firmware still wins.
+inline constexpr const char* kBuiltinWithFirmwareMirrorKey =
+    "/remote_screen/builtin_with_firmware_mirror";
+
 /// The nginx mount the installer set up, read from @p route_file
 /// ("/helixscreen/screen/"); empty when the file is absent or blank.
 std::string remote_screen_route(const std::string& route_file);

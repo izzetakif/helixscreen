@@ -7,6 +7,7 @@
 #include "ui_update_queue.h"
 
 #include "app_globals.h"
+#include "config.h"
 #include "data_root_resolver.h"
 #include "host_identity.h"
 #include "observer_factory.h"
@@ -43,8 +44,14 @@ bool remote_screen_firmware_provides() {
     if (mode && std::strcmp(mode, "firmware") == 0) {
         return true;
     }
-    // Presence, like DisplayManager's own gate on it: set at all means the mirror is attached.
-    return std::getenv("HELIX_REMOTE_SCREEN_FB0") != nullptr;
+    if (std::getenv("HELIX_REMOTE_SCREEN_FB0") == nullptr) {
+        return false;
+    }
+    // The fb0 mirror feeds the firmware's own screen page (Snapmaker U1 Extended
+    // Firmware), which polls snapshots. This setting runs the built-in server
+    // beside the mirror: frames sent as they change, and remote touch. The
+    // firmware page keeps its picture.
+    return !Config::get_instance()->get<bool>(kBuiltinWithFirmwareMirrorKey, false);
 }
 
 std::string remote_screen_route(const std::string& route_file) {

@@ -335,6 +335,26 @@ TEST_CASE("firmware_provides: both env spellings", "[remote_screen][settings]") 
     ::unsetenv("HELIX_REMOTE_SCREEN_FB0");
 }
 
+TEST_CASE("firmware_provides: the builtin setting runs the server beside the fb0 mirror",
+          "[remote_screen][settings]") {
+    Config* config = Config::get_instance();
+    const bool saved = config->get<bool>(kBuiltinWithFirmwareMirrorKey, false);
+    ::unsetenv("HELIX_REMOTE_SCREEN");
+    ::setenv("HELIX_REMOTE_SCREEN_FB0", "/dev/fb0", 1);
+
+    config->set<bool>(kBuiltinWithFirmwareMirrorKey, false);
+    CHECK(remote_screen_firmware_provides());
+    config->set<bool>(kBuiltinWithFirmwareMirrorKey, true);
+    CHECK_FALSE(remote_screen_firmware_provides());
+    // An explicit firmware mode still wins.
+    ::setenv("HELIX_REMOTE_SCREEN", "firmware", 1);
+    CHECK(remote_screen_firmware_provides());
+
+    ::unsetenv("HELIX_REMOTE_SCREEN");
+    ::unsetenv("HELIX_REMOTE_SCREEN_FB0");
+    config->set<bool>(kBuiltinWithFirmwareMirrorKey, saved);
+}
+
 TEST_CASE_METHOD(RemoteScreenFixture, "service: enabling view starts the server live",
                  "[remote_screen][settings]") {
     auto& svc = RemoteScreenService::instance();
